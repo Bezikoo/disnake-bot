@@ -1,0 +1,6 @@
+disnake
+disnake[voice]
+python-dotenv
+motor
+openai
+pytz
