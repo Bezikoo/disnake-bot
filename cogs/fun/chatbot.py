@@ -55,8 +55,7 @@ class ChatBot(commands.Cog):
                             },
                         ],
                         temperature=0.5,
-                        max_tokens=300,
-                        reasoning_effort='low',
+                        max_tokens=100,
                     )
 
                 resp = response.choices[0].message.content if response and response.choices else None
