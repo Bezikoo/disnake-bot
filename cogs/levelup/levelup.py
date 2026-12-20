@@ -4,7 +4,7 @@ import typing
 from config import Levelup, Misc, Channels
 import random
 from pymongo import UpdateOne
-from datetime import datetime
+from datetime import datetime, timedelta
 from motor import motor_asyncio
 import pytz
 import asyncio
@@ -20,8 +20,10 @@ class LevelUp(commands.Cog):
         self.cd = commands.CooldownMapping.from_cooldown(Levelup.rate, Levelup.per, commands.BucketType.member)        
         self.collection: motor_asyncio.AsyncIOMotorCollection = self.bot.db['members']
         self.notify_channel = self.bot.guild.get_channel(Levelup.notify_channel)
-        self.update_database.start()
-        self.daily_check.start()
+        if not self.update_database.is_running():
+            self.update_database.start()
+        if not self.daily_check.is_running():
+            self.daily_check.start()
 
         now = datetime.now()
         for voice_channel in self.bot.guild.voice_channels:
@@ -29,13 +31,15 @@ class LevelUp(commands.Cog):
             muted = []
             if voice_channel.category_id == Misc.categ_ignore:
                 for member in voice_channel.members:
-                    await self.add_to_cache(member.id)
+                    if member.id not in self.member_cache:
+                        await self.add_to_cache(member.id)
                     self.member_cache[member.id]['to_pop'] = False
                 continue
 
             for member in voice_channel.members:
                 if not member.bot:
-                    await self.add_to_cache(member.id)
+                    if member.id not in self.member_cache:
+                        await self.add_to_cache(member.id)
                     self.member_cache[member.id]['to_pop'] = False
                 if not (member.bot or member.voice.self_deaf or member.voice.deaf):
                     in_voice.append(member.id)
@@ -46,6 +50,8 @@ class LevelUp(commands.Cog):
                 continue
             else:
                 for member_id in in_voice:
+                    if member_id not in self.member_cache:
+                        await self.add_to_cache(member_id)
                     if member_id not in muted:
                         self.member_cache[member_id]['voice_time'] = now
 
@@ -54,7 +60,8 @@ class LevelUp(commands.Cog):
             muted = []            
             for member in stage_channel.members:
                 if not member.bot:
-                    await self.add_to_cache(member.id)
+                    if member.id not in self.member_cache:
+                        await self.add_to_cache(member.id)
                     self.member_cache[member.id]['to_pop'] = False
                 if not (member.bot or member.voice.self_deaf or member.voice.deaf):
                     in_voice.append(member.id)
@@ -65,6 +72,8 @@ class LevelUp(commands.Cog):
                 continue
             else:
                 for member_id in in_voice:
+                    if member_id not in self.member_cache:
+                        await self.add_to_cache(member_id)
                     if member_id not in muted:
                         self.member_cache[member_id]['voice_time'] = now
         
@@ -160,6 +169,8 @@ class LevelUp(commands.Cog):
     async def levelup_notify(self, member_id, level):
         notify = self.db_member_cache[member_id]['levelup_notify']
         member = self.bot.guild.get_member(member_id)
+        if member is None:
+            return
         if notify:
             message = member.mention
         else:
@@ -280,12 +291,14 @@ class LevelUp(commands.Cog):
     async def join(self, member: disnake.Member, before: disnake.VoiceState, after: disnake.VoiceState):
         if before.channel is None and after.channel is not None:
             if after.channel.category_id == Misc.categ_ignore:
-                await self.add_to_cache(member.id)
+                if member.id not in self.member_cache:
+                    await self.add_to_cache(member.id)
                 self.member_cache[member.id]['to_pop'] = False
                 return
 
             now = datetime.now()
-            await self.add_to_cache(member.id)
+            if member.id not in self.member_cache:
+                await self.add_to_cache(member.id)
             self.member_cache[member.id]['to_pop'] = False
             in_voice = []
             muted = []
@@ -301,6 +314,8 @@ class LevelUp(commands.Cog):
             
             else:
                 for m_id in in_voice:
+                    if m_id not in self.member_cache:
+                        await self.add_to_cache(m_id)
                     if m_id not in muted:
                         if self.member_cache[m_id]['voice_time'] is None:
                             self.member_cache[m_id]['voice_time'] = now
@@ -310,6 +325,8 @@ class LevelUp(commands.Cog):
         if before.channel and after.channel is None:
             member_id = member.id
             now = datetime.now()
+            if member_id not in self.member_cache:
+                await self.add_to_cache(member_id)
 
             if self.member_cache[member_id]['voice_time'] is not None:
                 await self.voice_calc(member_id, now)
@@ -317,7 +334,7 @@ class LevelUp(commands.Cog):
                 self.member_cache[member_id]['to_pop'] = True
             else:
                 self.member_cache[member_id]['to_pop'] = True
-                if self.member_cache[member_id]['messages'] == 0 and self.member_cache[member_id]['voice'] == 0.0 or self.member_cache[member_id]['xp'] == 0.0:
+                if self.member_cache[member_id]['messages'] == 0 and self.member_cache[member_id]['voice'] == 0.0 and self.member_cache[member_id]['xp'] == 0.0:
                     self.member_cache.pop(member_id)
 
             if before.channel.members:
@@ -331,6 +348,8 @@ class LevelUp(commands.Cog):
 
                 if len(in_voice) < Levelup.voice_min:
                     for m_id in in_voice:
+                        if m_id not in self.member_cache:
+                            await self.add_to_cache(m_id)
                         if m_id not in muted:
                             if self.member_cache[m_id]['voice_time'] is not None:
                                 await self.voice_calc(m_id, now)
@@ -339,6 +358,8 @@ class LevelUp(commands.Cog):
     @commands.Cog.listener('on_voice_state_update')
     async def switch(self, member: disnake.Member, before: disnake.VoiceState, after: disnake.VoiceState):
         if before.channel and after.channel and before.channel != after.channel:
+            if member.id not in self.member_cache:
+                await self.add_to_cache(member.id)
             if after.channel.category_id == Misc.categ_ignore:
                 if self.member_cache[member.id]['voice_time'] is not None:
                     await self.voice_calc(member.id, datetime.now())
@@ -362,6 +383,8 @@ class LevelUp(commands.Cog):
                         self.member_cache[member_id]['voice_time'] = None
                 else:
                     for m_id in in_voice:
+                        if m_id not in self.member_cache:
+                            await self.add_to_cache(m_id)
                         if m_id not in muted:
                             if self.member_cache[m_id]['voice_time'] is None:
                                 self.member_cache[m_id]['voice_time'] = now
@@ -377,6 +400,8 @@ class LevelUp(commands.Cog):
                 
                 if len(in_voice) < Levelup.voice_min:
                     for m_id in in_voice:
+                        if m_id not in self.member_cache:
+                            await self.add_to_cache(m_id)
                         if m_id not in muted:
                             if self.member_cache[m_id]['voice_time'] is not None:
                                 await self.voice_calc(m_id, now)
@@ -389,6 +414,8 @@ class LevelUp(commands.Cog):
                 return
             now = datetime.now()
             member_id = member.id
+            if member_id not in self.member_cache:
+                await self.add_to_cache(member_id)
 
             if member.voice.self_deaf or member.voice.self_mute or member.voice.deaf or member.voice.mute or member.voice.suppress:
                 if self.member_cache[member_id]['voice_time'] is not None:
@@ -405,12 +432,16 @@ class LevelUp(commands.Cog):
 
             if len(in_voice) < Levelup.voice_min:
                 for m_id in in_voice:
+                    if m_id not in self.member_cache:
+                        await self.add_to_cache(m_id)
                     if m_id not in muted:
                         if self.member_cache[m_id]['voice_time'] is not None:
                             await self.voice_calc(m_id, now)
                             self.member_cache[m_id]['voice_time'] = None
             else:
                 for m_id in in_voice:
+                    if m_id not in self.member_cache:
+                        await self.add_to_cache(m_id)
                     if m_id not in muted:
                         if self.member_cache[m_id]['voice_time'] is None:
                             self.member_cache[m_id]['voice_time'] = now
@@ -429,7 +460,7 @@ class LevelUp(commands.Cog):
                 if member.bot or member.id == message.author.id:
                     continue
 
-                elif count <= 5:
+                elif count < 5:
                     bulk_operations.append(
                         UpdateOne(
                             {'_id': member.id},
@@ -469,29 +500,27 @@ class LevelUp(commands.Cog):
                 cd = author.get('candies_cd', None)
 
             else:
-                await self.create_document(member.id)
+                await self.create_document(message.author.id)
                 cd = None
                     
-            if cd is not None:
-                if (now - cd).total_seconds() < 600:
-                    return
+            if cd is not None and (now - cd).total_seconds() < 600:
+                return
 
-            else:
-                await self.collection.update_one(
-                    {'_id': member.id},
-                    {
-                        '$set': {
-                            'candies_cd': now
-                        },
-                        '$setOnInsert': {
-                            'level': 1,
-                            'xp': 0.0,
-                            'messages': 0,
-                            'voice': 0.0,
-                            'levelup_notify': True,
-                        }
-                    }, upsert=True
-                )
+            await self.collection.update_one(
+                {'_id': message.author.id},
+                {
+                    '$set': {
+                        'candies_cd': now
+                    },
+                    '$setOnInsert': {
+                        'level': 1,
+                        'xp': 0.0,
+                        'messages': 0,
+                        'voice': 0.0,
+                        'levelup_notify': True,
+                    }
+                }, upsert=True
+            )
 
             if bulk_operations:
                 await self.collection.bulk_write(bulk_operations)
@@ -499,12 +528,15 @@ class LevelUp(commands.Cog):
     @commands.Cog.listener('on_raw_reaction_add')
     async def reaction(self, payload: disnake.RawReactionActionEvent):
         member = payload.member
-        if member.bot:
+        if member is None or member.bot:
             return
         if payload.emoji.name != Levelup.emoji:
             return
+        channel = self.bot.get_channel(payload.channel_id)
+        if channel is None:
+            return
         try:
-            message: disnake.Message = await self.bot.get_channel(payload.channel_id).fetch_message(payload.message_id)
+            message: disnake.Message = await channel.fetch_message(payload.message_id)
         except disnake.NotFound:
             return    
         if message.author.bot or message.author.id == member.id:
@@ -543,7 +575,7 @@ class LevelUp(commands.Cog):
                     'messages': 0,
                     'voice': 0.0,
                     'levelup_notify': True,
-                    'canides_cd': None
+                    'candies_cd': None
                 },
             }, upsert=True
         )
@@ -571,98 +603,117 @@ class LevelUp(commands.Cog):
 
     @tasks.loop(seconds=90)
     async def update_database(self):
-        if not self.member_cache:
-            return
+        try:
+            if not self.member_cache:
+                return
 
-        bulk_operations = []
-        member_ids = list(self.member_cache.keys())
-        now = datetime.now()
-        for member_id in member_ids:
-            if self.member_cache[member_id]['voice_time'] is not None:
-                await self.voice_calc(member_id, now)
-                self.member_cache[member_id]['voice_time'] = now
-                await self.check_levelup(member_id)
-            elif self.member_cache[member_id]['voice'] > 0.0 and self.member_cache[member_id]['voice_time'] is None:    
-                await self.check_levelup(member_id)
+            bulk_operations = []
+            member_ids = list(self.member_cache.keys())
+            now = datetime.now()
+            for member_id in member_ids:
+                if member_id not in self.member_cache:
+                    continue
+                if self.member_cache[member_id]['voice_time'] is not None:
+                    await self.voice_calc(member_id, now)
+                    self.member_cache[member_id]['voice_time'] = now
+                    needs_check = True
+                else:
+                    needs_check = self.member_cache[member_id]['voice'] > 0.0
+                if needs_check:
+                    # a failed levelup notify must not abort the loop and drop already-reset XP
+                    try:
+                        await self.check_levelup(member_id)
+                    except Exception as e:
+                        print(f'check_levelup error for {member_id}: {e}')
+                if member_id not in self.member_cache:
+                    continue
 
-            bulk_operations.append(
-                UpdateOne(
-                    {'_id': member_id},
-                    {
-                        '$inc': {
-                            'xp': self.member_cache.get(member_id, {}).get('xp', 0.0),
-                            'messages': self.member_cache.get(member_id, {}).get('messages', 0),
-                            'voice': self.member_cache.get(member_id, {}).get('voice', 0.0),
-                            'daily.xp': self.member_cache.get(member_id, {}).get('xp', 0.0),
-                            'daily.messages': self.member_cache.get(member_id, {}).get('messages', 0),
-                            'daily.voice': self.member_cache.get(member_id, {}).get('voice', 0.0)
-                        },
-                        '$setOnInsert': {
-                            'level': 1,
-                            'levelup_notify': True
-                        }
-                    }, upsert=True
+                bulk_operations.append(
+                    UpdateOne(
+                        {'_id': member_id},
+                        {
+                            '$inc': {
+                                'xp': self.member_cache.get(member_id, {}).get('xp', 0.0),
+                                'messages': self.member_cache.get(member_id, {}).get('messages', 0),
+                                'voice': self.member_cache.get(member_id, {}).get('voice', 0.0),
+                                'daily.xp': self.member_cache.get(member_id, {}).get('xp', 0.0),
+                                'daily.messages': self.member_cache.get(member_id, {}).get('messages', 0),
+                                'daily.voice': self.member_cache.get(member_id, {}).get('voice', 0.0)
+                            },
+                            '$setOnInsert': {
+                                'level': 1,
+                                'levelup_notify': True
+                            }
+                        }, upsert=True
+                    )
                 )
-            )
 
-            if self.member_cache[member_id]['to_pop'] is True:
-                self.member_cache.pop(member_id)
-            else:
-                self.member_cache[member_id]['voice'] = 0.0
-                self.member_cache[member_id]['xp'] = 0.0
-                self.member_cache[member_id]['messages'] = 0
+                if self.member_cache[member_id]['to_pop'] is True:
+                    self.member_cache.pop(member_id)
+                else:
+                    self.member_cache[member_id]['voice'] = 0.0
+                    self.member_cache[member_id]['xp'] = 0.0
+                    self.member_cache[member_id]['messages'] = 0
                     
-        if bulk_operations:    
-            await self.collection.bulk_write(bulk_operations)
+            if bulk_operations:    
+                await self.collection.bulk_write(bulk_operations)
 
-        self.db_member_cache.clear()
+            self.db_member_cache.clear()
+        except Exception as e:
+            print(f'update_database error: {e}')
 
 
     @tasks.loop(seconds=1)
     async def daily_check(self):
-        kyiv = pytz.timezone('Europe/Kiev')
-        now = datetime.now(kyiv)
-        if now.hour == 0 and now.minute == 0:
-            daily_date: datetime = await self.collection.find_one({'_id': 'config'}, {'_id': 1, 'daily_date': 1})
-            daily_date = kyiv.localize(daily_date['daily_date'])
-            if now > daily_date:
-                await self.update_database()
-                documents = await self.collection.find({'daily': {'$exists': True}}, {'daily': 1, '_id': 1}).sort('daily.xp', -1).limit(5).to_list(None)
-                if len(documents) < 1:
+        try:
+            kyiv = pytz.timezone('Europe/Kiev')
+            now = datetime.now(kyiv)
+            if now.hour == 0 and now.minute == 0:
+                config = await self.collection.find_one({'_id': 'config'}, {'_id': 1, 'daily_date': 1})
+                if config is None or not config.get('daily_date'):
+                    due = True
+                else:
+                    due = now > kyiv.localize(config['daily_date'])
+                if due:
+                    await self.update_database()
+                    documents = await self.collection.find({'daily': {'$exists': True}}, {'daily': 1, '_id': 1}).sort('daily.xp', -1).limit(5).to_list(None)
+                    if len(documents) < 1:
+                        await asyncio.sleep(60)
+                        return
+                    embed = disnake.Embed(
+                        title='🏆 Топ 5 найактивніших за добу',
+                        color=disnake.Color.orange(),
+                        timestamp=now
+                    )
+                    pos = 1
+                    top_three = {1: '🥇', 2: '🥈', 3: '🥉'}            
+                    for mem in documents:
+                        if mem['daily']['xp'] == 0.0 and mem['daily']['messages'] == 0 and mem['daily']['voice'] == 0.0:
+                            continue
+                        member = self.bot.guild.get_member(mem['_id'])
+                        if member is not None:
+                            emoji = top_three.get(pos, '')
+                            embed.add_field(name='', value=f"{emoji} **#{pos} {member.mention}**\n**XP:** {int(mem['daily']['xp'])} | 💬 {mem['daily']['messages']} | 🔊 {await self.format_voice_time(mem['daily']['voice'])}", inline=False)
+                            pos += 1
+                    embed.set_thumbnail(url=self.bot.guild.icon.url if self.bot.guild.icon else None)
+                    embed.set_image(url='https://cdn-longterm.mee6.xyz/plugins/embeds/images/418382286317158410/6025542471766313b1572390ee17c9949ea6bac50e3fe5360d7e84e57b0180a8.gif')
+                    channel = self.bot.guild.get_channel(Channels.svitlicia)
+                    if embed.fields:
+                        await channel.send(embed=embed)
+
+                    now = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+                    await self.collection.update_one({'_id': 'config'}, {'$set': {'daily_date': now}}, upsert=True)
+                    await self.collection.update_many({}, {
+                        '$set': {
+                            'daily.xp': 0.0,
+                            'daily.messages': 0,
+                            'daily.voice': 0.0
+                        }
+                    })
+
                     await asyncio.sleep(60)
-                    return
-                embed = disnake.Embed(
-                    title='🏆 Топ 5 найактивніших за добу',
-                    color=disnake.Color.orange(),
-                    timestamp=now
-                )
-                pos = 1
-                top_three = {1: '🥇', 2: '🥈', 3: '🥉'}            
-                for mem in documents:
-                    if mem['daily']['xp'] == 0.0 and mem['daily']['messages'] == 0 and mem['daily']['voice'] == 0.0:
-                        continue
-                    member = self.bot.guild.get_member(mem['_id'])
-                    if member is not None:
-                        emoji = top_three.get(pos, '')
-                        embed.add_field(name='', value=f"{emoji} **#{pos} {member.mention}**\n**XP:** {int(mem['daily']['xp'])} | 💬 {mem['daily']['messages']} | 🔊 {await self.format_voice_time(mem['daily']['voice'])}", inline=False)
-                        pos += 1
-                embed.set_thumbnail(url=self.bot.guild.icon.url)
-                embed.set_image(url='https://cdn-longterm.mee6.xyz/plugins/embeds/images/418382286317158410/6025542471766313b1572390ee17c9949ea6bac50e3fe5360d7e84e57b0180a8.gif')
-                channel = self.bot.guild.get_channel(Channels.svitlicia)
-                if embed.fields:
-                    await channel.send(embed=embed)
-
-                now = now.replace(day=now.day + 1, hour=0, minute=0, second=0, microsecond=0)
-                await self.collection.update_one({'_id': 'config'}, {'$set': {'daily_date': now}})
-                await self.collection.update_many({}, {
-                    '$set': {
-                        'daily.xp': 0.0,
-                        'daily.messages': 0,
-                        'daily.voice': 0.0
-                    }
-                })
-
-                await asyncio.sleep(60)
+        except Exception as e:
+            print(f'daily_check error: {e}')
 
 def setup(bot):
     bot.add_cog(LevelUp(bot))

@@ -1,3 +1,4 @@
+import disnake
 from disnake.ext import commands
 from disnake.ext.commands.errors import MissingAnyRole, CommandOnCooldown, MemberNotFound
 from cogs.utils.errors import SelfVerify
@@ -18,6 +19,11 @@ class ErrorHandler(commands.Cog):
         elif isinstance(error, SelfVerify):
             pass   
         else:
+            # inter.send falls back to followup when the command already deferred
+            try:
+                await inter.send('❌ Сталася помилка', ephemeral=True)
+            except disnake.HTTPException:
+                pass
             raise error
 
     @commands.Cog.listener()
@@ -30,6 +36,11 @@ class ErrorHandler(commands.Cog):
         elif isinstance(error, SelfVerify):
             pass    
         else:
+            # inter.send falls back to followup when the command already deferred
+            try:
+                await inter.send('❌ Сталася помилка', ephemeral=True)
+            except disnake.HTTPException:
+                pass
             raise error
 
 def setup(bot: commands.InteractionBot):

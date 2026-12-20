@@ -65,3 +65,5 @@ class Misc():
     gpt_chance = 0.03
     categ_ignore = <CATEGORY_ID>
     bot_channel = <CHANNEL_ID>
+    llm_base_url = 'https://api.groq.com/openai/v1'
+    llm_model = 'openai/gpt-oss-120b'

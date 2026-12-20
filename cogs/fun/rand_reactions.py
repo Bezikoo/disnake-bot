@@ -13,8 +13,13 @@ class RandReactions(commands.Cog):
             if not isinstance(message.channel, disnake.DMChannel):
                 if not message.author.bot:
                     emojis = self.bot.guild.emojis
+                    if not emojis:
+                        return
                     emoji = random.choice(emojis)
-                    await message.add_reaction(emoji)
+                    try:
+                        await message.add_reaction(emoji)
+                    except disnake.HTTPException:
+                        pass
 
 def setup(bot):
     bot.add_cog(RandReactions(bot))                

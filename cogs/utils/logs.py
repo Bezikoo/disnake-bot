@@ -1,3 +1,4 @@
+import asyncio
 import disnake
 from disnake.ext import commands, tasks
 from config import Invites
@@ -5,17 +6,56 @@ from typing import Dict
 import datetime
 from config import Channels
 
+
+def _moderator(entry) -> str:
+    if entry.user.bot and entry.reason and '(by: ' in entry.reason:
+        return f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
+    return entry.user.mention
+
+
+def _trim(text, limit=1024) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def _expired(invite, now) -> bool:
+    max_age = getattr(invite, 'max_age', 0)
+    created_at = getattr(invite, 'created_at', None)
+    return bool(max_age and created_at and created_at + datetime.timedelta(seconds=max_age) < now)
+
+
+def _match_invite(before: dict, after: dict, recently_deleted: dict, now):
+    for code, cached in before.items():
+        if code in after and after[code].uses > cached.uses:
+            return code, cached
+    # INVITE_DELETE for an exhausted invite may arrive after GUILD_MEMBER_ADD
+    for code, cached in before.items():
+        if code not in after and not _expired(cached, now) and cached.max_uses and cached.uses + 1 >= cached.max_uses:
+            return code, cached
+    for code, (cached, deleted_at) in recently_deleted.items():
+        if (now - deleted_at).total_seconds() <= 15 and cached.max_uses and cached.uses + 1 >= cached.max_uses:
+            return code, cached
+    return None
+
+
 class Logs(commands.Cog):
     def __init__(self, bot: commands.InteractionBot):
         self.bot = bot
         self.invite_dict: Dict[str, disnake.Invite] = {}
+        self.recently_deleted: Dict[str, tuple] = {}
+        self.join_lock = asyncio.Lock()
 
 
     @tasks.loop(minutes=5)
     async def check_invites(self):
-        for code, invite in self.invite_dict.copy().items():
-            if invite.code not in [invite.code for invite in await self.bot.guild.invites()]:
-                self.invite_dict.pop(code, None)
+        try:
+            invites = await self.bot.guild.invites()
+            self.invite_dict = {invite.code: invite for invite in invites}
+            now = disnake.utils.utcnow()
+            for code, (_, deleted_at) in self.recently_deleted.copy().items():
+                if (now - deleted_at).total_seconds() > 60:
+                    self.recently_deleted.pop(code, None)
+        except Exception as e:
+            print(f'check_invites error: {e}')
 
 
     @commands.Cog.listener('on_ready')
@@ -26,7 +66,8 @@ class Logs(commands.Cog):
         self.voiceLogs = self.bot.guild.get_channel(Channels.voiceLogs)
         invites = await self.bot.guild.invites()
         self.invite_dict = {invite.code: invite for invite in invites}
-        self.check_invites.start()
+        if not self.check_invites.is_running():
+            self.check_invites.start()
 
 
 
@@ -80,19 +121,27 @@ class Logs(commands.Cog):
             icon_url=self.bot.user.display_avatar.url
         )
         await self.inviteLogs.send(embed=embed)
-        if invite.max_uses != 1:
-            self.invite_dict.pop(invite.code, None)
+        cached = self.invite_dict.pop(invite.code, None)
+        if cached is not None:
+            self.recently_deleted[invite.code] = (cached, disnake.utils.utcnow())
 
 
     @commands.Cog.listener()
     async def on_member_join(self, member: disnake.Member):
-        invites_before = self.invite_dict.copy()
-        invites_after = await self.bot.guild.invites()
-        after_invite_dict = {invite.code: invite for invite in invites_after}
-
-        for code, invite in invites_before.items():
-            if code not in after_invite_dict or invite.uses < after_invite_dict[code].uses:
-                color = disnake.Color.green()
+        async with self.join_lock:
+            try:
+                invites_after = await self.bot.guild.invites()
+                after_invite_dict = {invite.code: invite for invite in invites_after}
+                match = _match_invite(self.invite_dict, after_invite_dict, self.recently_deleted, disnake.utils.utcnow())
+            except disnake.HTTPException as e:
+                print(f'Error fetching invites on join: {e}')
+                after_invite_dict = None
+                match = None
+            code = None
+            color = disnake.Color.green()
+            if match is not None:
+                code, invite = match
+                self.recently_deleted.pop(code, None)
                 if code == Invites.disboard:
                     description = f'**{member.mention} приєднався(лась) до сервера через [Disboard](https://disboard.org/)**'
                 elif code == Invites.myserver:
@@ -102,32 +151,41 @@ class Logs(commands.Cog):
                 elif code == Invites.serverdiscord:
                     description = f'**{member.mention} приєднався(лась) до сервера через [ServerDiscord](https://server-discord.com/)**'
                 else:
-                    description = f'**{member.mention} був(ла) запрошений(а) {invite.inviter.mention}**'
+                    inviter = invite.inviter.mention if invite.inviter else 'невідомим'
+                    description = f'**{member.mention} був(ла) запрошений(а) {inviter}**'
                     color = disnake.Color.blurple()
-                embed = disnake.Embed(
-                    description=description,
-                    color=color,
-                    timestamp=disnake.utils.utcnow()
-                )
-                embed.set_author(
-                    name=member.display_name, 
-                    icon_url=member.display_avatar.url
-                )
-                embed.set_thumbnail(
-                    url=member.display_avatar.url
-                )
-                embed.add_field(name='Інвайт:', value=f'[{code}](https://discord.gg/{code})', inline=False)
-                embed.add_field(
-                    name='',
-                    value=f'🕒 Акаунт створено: {disnake.utils.format_dt(member.created_at, "R")}'
-                )
-                await self.joinRemove.send(embed=embed)
+            else:
+                description = f'**{member.mention} приєднався(лась) до сервера (інвайт не визначено)**'
+                if 'VANITY_URL' in self.bot.guild.features:
+                    try:
+                        vanity = await self.bot.guild.vanity_invite()
+                        code = vanity.code
+                        description = f'**{member.mention} приєднався(лась) до сервера через персональне посилання**'
+                    except Exception as e:
+                        print(f'Vanity invite error: {e}')
 
-                if invite.max_uses == 1:
-                    self.invite_dict.pop(code, None)
-                else:
-                    self.invite_dict[code] = after_invite_dict[code]
-                break
+            embed = disnake.Embed(
+                description=description,
+                color=color,
+                timestamp=disnake.utils.utcnow()
+            )
+            embed.set_author(
+                name=member.display_name, 
+                icon_url=member.display_avatar.url
+            )
+            embed.set_thumbnail(
+                url=member.display_avatar.url
+            )
+            if code is not None:
+                embed.add_field(name='Інвайт:', value=f'[{code}](https://discord.gg/{code})', inline=False)
+            embed.add_field(
+                name='',
+                value=f'🕒 Акаунт створено: {disnake.utils.format_dt(member.created_at, "R")}'
+            )
+            await self.joinRemove.send(embed=embed)
+
+            if after_invite_dict is not None:
+                self.invite_dict = after_invite_dict
 
 
     @commands.Cog.listener('on_member_remove')
@@ -147,10 +205,7 @@ class Logs(commands.Cog):
                         value=entry.reason.split('(by:')[0] if entry.reason else '-',
                         inline=False
                     )
-                    if entry.user.bot and '(by: ' in entry.reason:
-                        mod = f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
-                    else:
-                        mod = entry.user.mention
+                    mod = _moderator(entry)
                     embed.add_field(
                         name='**Відповідальний(а):**',
                         value=mod,
@@ -210,6 +265,8 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener('on_message_edit')
     async def message_edit(self, before, after):
+        if before.guild is None:
+            return
         if before.author.bot or before.pinned != after.pinned:
             return
         if len(after.embeds) > len(before.embeds):
@@ -229,12 +286,12 @@ class Logs(commands.Cog):
         if before.content or after.content:
             embed.add_field(
                 name='**До:**',
-                value=f'{before.content if before.content else " "}',
+                value=_trim(before.content if before.content else " "),
                 inline=False
             )
             embed.add_field(
                 name='**Після:**',
-                value=f'{after.content if after.content else " "}',
+                value=_trim(after.content if after.content else " "),
                 inline=False
             )
 
@@ -242,7 +299,7 @@ class Logs(commands.Cog):
             attachments_urls = '\n'.join([attachment.url for attachment in after.attachments])
             embed.add_field(
                 name='Вкладення:',
-                value=attachments_urls or "Без вкладень",
+                value=_trim(attachments_urls or "Без вкладень"),
                 inline=False
             )
 
@@ -274,7 +331,7 @@ class Logs(commands.Cog):
         if message.content:
             embed.add_field(
                 name='Повідомлення:',
-                value=f'{message.content}',
+                value=_trim(message.content),
                 inline=False
             )
 
@@ -282,7 +339,7 @@ class Logs(commands.Cog):
             attachments_urls = '\n'.join([attachment.url for attachment in message.attachments])
             embed.add_field(
                 name='Вкладення:',
-                value=attachments_urls,
+                value=_trim(attachments_urls),
                 inline=False
             )
 
@@ -340,20 +397,21 @@ class Logs(commands.Cog):
             await self.logs.send(embed=embed)
     
 
+    async def _find_entry(self, guild, action, target_id):
+        try:
+            audit_logs = await guild.audit_logs(limit=5, action=action).flatten()
+            now = disnake.utils.utcnow()
+            # recency check: an old entry for the same target would name the wrong moderator
+            return next((e for e in audit_logs if e.target and e.target.id == target_id and (now - e.created_at).total_seconds() < 15), None)
+        except Exception as e:
+            print(f"Error fetching audit log: {e}")
+            return None
+
+
     @commands.Cog.listener('on_member_update')
     async def member_timeout_update(self, before, after):
         if before._communication_disabled_until != after._communication_disabled_until and after._communication_disabled_until is not None and after._communication_disabled_until > disnake.utils.utcnow():
-            try:
-                audit_logs = await after.guild.audit_logs(limit=1, action=disnake.AuditLogAction.member_update).flatten()
-                if audit_logs:
-                    entry = audit_logs[0]
-                    if entry.target.id == after.id:
-                        moderator = entry.user
-                    else:
-                        moderator = "Unknown"
-            except Exception as e:
-                moderator = "Unknown"
-                print(f"Error fetching audit log for timeout: {e}")
+            entry = await self._find_entry(after.guild, disnake.AuditLogAction.member_update, after.id)
 
             timestamp_str = disnake.utils.format_dt(after._communication_disabled_until, style='R')
 
@@ -369,13 +427,10 @@ class Logs(commands.Cog):
             )
             embed.add_field(
                 name='**Причина:**',
-                value=f'{entry.reason.split("(by:")[0] if entry.reason else "-"}',
+                value=f'{entry.reason.split("(by:")[0] if entry and entry.reason else "-"}',
                 inline=False
             )
-            if entry.user.bot and '(by: ' in entry.reason:
-                mod = f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
-            else:
-                mod = entry.user.mention
+            mod = _moderator(entry) if entry else 'Невідомо'
             embed.add_field(
                 name='**Відповідальний(а):**',
                 value=mod,
@@ -388,28 +443,14 @@ class Logs(commands.Cog):
             await self.logs.send(embed=embed)
 
         elif before._communication_disabled_until != after._communication_disabled_until and after._communication_disabled_until is None:
-            timestamp_str = disnake.utils.format_dt(disnake.utils.utcnow(), style='R')
-            try:
-                audit_logs = await after.guild.audit_logs(limit=1, action=disnake.AuditLogAction.member_update).flatten()
-                if audit_logs:
-                    entry = audit_logs[0]
-                    if entry.target.id == after.id:
-                        moderator = entry.user
-                    else:
-                        moderator = "Unknown"
-            except Exception as e:
-                moderator = "Unknown"
-                print(f"Error fetching audit log for timeout: {e}")
+            entry = await self._find_entry(after.guild, disnake.AuditLogAction.member_update, after.id)
 
             embed = disnake.Embed(
                 color=disnake.Color.green(),
                 description=f'**{after.mention} був(ла) завчасно звільнений(а) з тайм-ауту**',
                 timestamp=disnake.utils.utcnow()
             )
-            if entry.user.bot and '(by: ' in entry.reason:
-                mod = f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
-            else:
-                mod = entry.user.mention
+            mod = _moderator(entry) if entry else 'Невідомо'
             embed.add_field(
                 name='**Відповідальний(а):**',
                 value=mod,
@@ -441,78 +482,64 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener('on_member_ban')
     async def member_ban(self, guild, user):
-        audit = await guild.audit_logs(limit=1, action=disnake.AuditLogAction.ban).flatten()
-        if audit:
-            entry = audit[0]
-            embed = disnake.Embed(
-                color=disnake.Color.red(),
-                description=f'**{user.mention} був(ла) забанений(а)**',
-                timestamp=disnake.utils.utcnow()
-            )
-            embed.add_field(
-                name='**Причина:**',
-                value=entry.reason.split('(by:')[0] if entry.reason else '-',
-                inline=False
-            )
-            if entry.user.bot and '(by: ' in entry.reason:
-                mod = f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
-            else:
-                mod = entry.user.mention
-            embed.add_field(
-                name='**Відповідальний(а):**',
-                value=mod,
-                inline=False
-            )
-            embed.set_author(
-                name=user.display_name,
-                icon_url=user.display_avatar.url
-            )
-            embed.set_thumbnail(
-                url=user.display_avatar.url
-            )
+        entry = await self._find_entry(guild, disnake.AuditLogAction.ban, user.id)
+        embed = disnake.Embed(
+            color=disnake.Color.red(),
+            description=f'**{user.mention} був(ла) забанений(а)**',
+            timestamp=disnake.utils.utcnow()
+        )
+        embed.add_field(
+            name='**Причина:**',
+            value=entry.reason.split('(by:')[0] if entry and entry.reason else '-',
+            inline=False
+        )
+        mod = _moderator(entry) if entry else 'Невідомо'
+        embed.add_field(
+            name='**Відповідальний(а):**',
+            value=mod,
+            inline=False
+        )
+        embed.set_author(
+            name=user.display_name,
+            icon_url=user.display_avatar.url
+        )
+        embed.set_thumbnail(
+            url=user.display_avatar.url
+        )
 
-            await self.logs.send(embed=embed)
-        else:
-            pass
+        await self.logs.send(embed=embed)
 
 
     @commands.Cog.listener('on_member_unban')
     async def member_unban(self, guild, user):
-        audit = await guild.audit_logs(limit=1, action=disnake.AuditLogAction.unban).flatten()
-        if audit:
-            entry = audit[0]
-            embed = disnake.Embed(
-                color=disnake.Color.green(),
-                description=f'**{user.mention} був(ла) розбанений(а)**',
-                timestamp=disnake.utils.utcnow()
-            )
-            embed.add_field(
-                name='**Причина:**',
-                value=entry.reason.split('(by:')[0] if entry.reason else '-',
-                inline=False
-            )
-            if entry.user.bot and '(by: ' in entry.reason:
-                mod = f'<@{entry.reason.split('(by: ')[1].replace(')', '')}>'
-            else:
-                mod = entry.user.mention
-            embed.add_field(
-                name='**Відповідальний(а):**',
-                value=mod,
-                inline=False
-            )
-            embed.set_author(
-                name=user.display_name,
-                icon_url=user.display_avatar.url
-            )
-            embed.set_thumbnail(
-                url=user.display_avatar.url
-            )
+        entry = await self._find_entry(guild, disnake.AuditLogAction.unban, user.id)
+        embed = disnake.Embed(
+            color=disnake.Color.green(),
+            description=f'**{user.mention} був(ла) розбанений(а)**',
+            timestamp=disnake.utils.utcnow()
+        )
+        embed.add_field(
+            name='**Причина:**',
+            value=entry.reason.split('(by:')[0] if entry and entry.reason else '-',
+            inline=False
+        )
+        mod = _moderator(entry) if entry else 'Невідомо'
+        embed.add_field(
+            name='**Відповідальний(а):**',
+            value=mod,
+            inline=False
+        )
+        embed.set_author(
+            name=user.display_name,
+            icon_url=user.display_avatar.url
+        )
+        embed.set_thumbnail(
+            url=user.display_avatar.url
+        )
 
-            await self.logs.send(embed=embed)
-        else:
-            pass           
+        await self.logs.send(embed=embed)
 
-    
+
     @commands.Cog.listener('on_slash_command_completion')
     async def slash_command_exec(self, inter: disnake.ApplicationCommandInteraction):
         if inter.data.name == 'verify':
@@ -554,3 +581,23 @@ class Logs(commands.Cog):
     
 def setup(bot: commands.InteractionBot):
     bot.add_cog(Logs(bot))
+
+
+if __name__ == '__main__':
+    from types import SimpleNamespace as NS
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ago = lambda sec: now - datetime.timedelta(seconds=sec)
+    # admin B's single-use invite deleted manually long ago must not beat admin A's invite used 0 -> 1
+    inv_a = NS(code='a', uses=0, max_uses=0)
+    inv_b = NS(code='b', uses=0, max_uses=1)
+    assert _match_invite({'a': inv_a}, {'a': NS(code='a', uses=1, max_uses=0)}, {'b': (inv_b, ago(30))}, now) == ('a', inv_a)
+    # exhausted single-use invite just deleted is matched
+    assert _match_invite({}, {}, {'b': (inv_b, ago(5))}, now) == ('b', inv_b)
+    # stale deletion alone is not matched
+    assert _match_invite({}, {}, {'b': (inv_b, ago(30))}, now) is None
+    # exhausted single-use invite gone from guild before INVITE_DELETE arrived is matched
+    assert _match_invite({'b': inv_b}, {}, {}, now) == ('b', inv_b)
+    # single-use invite that expired by max_age (not used) is not matched
+    inv_old = NS(code='c', uses=0, max_uses=1, max_age=60, created_at=ago(120))
+    assert _match_invite({'c': inv_old}, {}, {}, now) is None
+    print('ok')
