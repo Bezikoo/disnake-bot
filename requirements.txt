@@ -1,6 +1,7 @@
 disnake
-disnake[voice]
+disnake[voice]>=2.12
 python-dotenv
 motor
 openai
 pytz
+yt-dlp
