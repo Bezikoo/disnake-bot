@@ -1,4 +1,13 @@
 # Private Multipurpose Discord Bot
+
+> **Зміни у цьому форку**
+> - **Інвайти:** бот приписував вхід не тому адміну (пам'ятав старі видалені одноразові інвайти). Тепер рахується лише реально використаний інвайт, а вхід логується завжди.
+> - **Чатбот:** мовчав (стара модель на aimlapi, помилки не показувались). Тепер Groq (`config.Misc.llm_model`), відповідає на згадку та reply. Ключ — `LLAMA_KEY`.
+> - **Стабільність:** фонові задачі (щоденний топ, дні народження, автокік, кеш інвайтів) зупинялись назавжди після першої помилки або reconnect. Тепер не падають; виправлено кінець місяця і 29 лютого.
+> - **Дрібне:** кулдаун бутербродів тепер на того, хто дає; правильний модератор у логах бан/тайм-аут; довгі повідомлення більше не ламають лог; `.gitignore` для `.env`.
+>
+> Потрібно ввімкнути **Message Content intent** і дати боту **Manage Server** + **View Audit Log**.
+
 This unfinished bot was used some time ago on a private server shared by my friends and me. Despite being incomplete, it offers some (occasionally not-so-useful) features. The bot uses a MongoDB database for data storage.
 ### Leveling System
 The bot calculates EXP based on your activity in text channels, threads, forums, etc. Additionally, it can track voice activity by measuring the time spent in voice channels or on stages.
